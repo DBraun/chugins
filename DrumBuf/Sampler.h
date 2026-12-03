@@ -8,7 +8,6 @@
 
 #include "PolyVoiceManager.h"
 #include <cstdint>
-#include <sndfile.h>
 #include <string>
 
 // Envelope states
@@ -29,10 +28,22 @@ enum InterpolationMode {
     INTERP_LAGRANGE = 2  // 4-point Lagrange interpolation (higher quality)
 };
 
+enum class SamplerExpression { Tuning, Brightness, Pressure };
+
 //-----------------------------------------------------------------------------
 // SamplerVoice - Per-voice playback state
 //-----------------------------------------------------------------------------
 struct SamplerVoice : public VoiceBase {
+    bool matches(int key, int id, int channel) const;
+
+    int noteId = -1;
+    int noteChannel = 0;
+    double tuning = 0.0;
+    double pressure = 0.0;
+    double brightnessPole = 0.0;
+    double brightnessLeft = 0.0;
+    double brightnessRight = 0.0;
+
     // Playback state
     double playhead;           // Current position in buffer (samples)
     double velocity;           // Note velocity (0.0-1.0, normalized)
@@ -88,7 +99,10 @@ public:
     bool loadArray(const float* audio, size_t frames, int channels, double sampleRate);
 
     // Playback control
-    void noteOn(int note, int velocity);
+    void noteOn(int note, int velocity, int noteId = -1, int channel = 0);
+    // Negative address fields match any value.
+    void releaseMatching(int key, int noteId, int channel);
+    void expressMatching(int key, int noteId, int channel, SamplerExpression dimension, double value);
     void noteOff();          // Turn off all voices
     void noteOff(int note);  // Turn off voices playing specific note
     void allNotesOff();      // Immediately stop all voices
@@ -224,7 +238,7 @@ private:
     // Sample Buffer
     // ========================================================================
     float* m_buffer;            // Audio sample buffer (interleaved if multi-channel)
-    sf_count_t m_bufferFrames;  // Total number of frames in buffer
+    int64_t m_bufferFrames;  // Total number of frames in buffer
     int m_channels;             // Number of channels in loaded file (1=mono, 2=stereo)
     double m_fileSampleRate;    // File's original sample rate (for sample-rate independent marker times)
     std::string m_filename;     // Path to currently loaded file

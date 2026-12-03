@@ -8,10 +8,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#ifndef DB_SAMPLER_PACKET_HOST
+#include <iostream>
+#include <sndfile.h>
+#endif
 
 namespace {
 constexpr double kPi = 3.14159265358979323846;  // <cmath>'s M_PI is not portable (MSVC)
@@ -50,6 +53,10 @@ SamplerVoice::SamplerVoice()
 
 void SamplerVoice::reset() {
     VoiceBase::reset();  // Reset base class members
+    noteId = -1;
+    noteChannel = 0;
+    tuning = pressure = brightnessPole = 0.0;
+    brightnessLeft = brightnessRight = 0.0;
     playhead = 0.0;
     velocity = 1.0;
     pingpongDirection = 1.0;
@@ -66,6 +73,11 @@ void SamplerVoice::reset() {
     releaseRequested = false;
     ageSamples = 0;
     currentLevel = 0.0;
+}
+
+bool SamplerVoice::matches(int key, int id, int channel) const {
+    return (key < 0 || key == note) && (id < 0 || id == noteId) &&
+           (channel < 0 || channel == noteChannel);
 }
 
 //-----------------------------------------------------------------------------
@@ -133,6 +145,7 @@ bool Sampler::loadArray(const float* audio, size_t frames, int channels, double 
     return true;
 }
 
+#ifndef DB_SAMPLER_PACKET_HOST
 bool Sampler::read(const std::string& filename) {
     SF_INFO sfinfo;
     memset(&sfinfo, 0, sizeof(SF_INFO));
@@ -202,10 +215,12 @@ bool Sampler::read(const std::string& filename) {
     return true;
 }
 
+#endif
+
 //-----------------------------------------------------------------------------
 // Playback control
 //-----------------------------------------------------------------------------
-void Sampler::noteOn(int note, int velocity) {
+void Sampler::noteOn(int note, int velocity, int noteId, int channel) {
     if (note < 0 || note > 127) return;
     if (!m_buffer || m_bufferFrames == 0) return;
 
@@ -218,6 +233,8 @@ void Sampler::noteOn(int note, int velocity) {
     // Allocate a voice (finds free voice or steals one)
     SamplerVoice* voice = m_voiceManager.allocateVoice(note);
     if (!voice) return;
+    voice->noteId = noteId;
+    voice->noteChannel = channel;
 
     // Apply velocity sensitivity curve. Clamp first: pow(negative, non-integer)
     // is NaN, which would poison every sample of the voice and the mix.
@@ -332,6 +349,33 @@ void Sampler::noteOff(int note) {
     m_voiceManager.forEachVoiceByNote(note, [this](SamplerVoice* voice) { releaseVoice(voice); });
 }
 
+void Sampler::releaseMatching(int key, int noteId, int channel) {
+    m_voiceManager.forEachActiveVoice([&](SamplerVoice* voice) {
+        if (voice->matches(key, noteId, channel)) releaseVoice(voice);
+    });
+}
+
+void Sampler::expressMatching(int key, int noteId, int channel, SamplerExpression dimension, double value) {
+    if (!isFinite(value)) return;
+    m_voiceManager.forEachActiveVoice([&](SamplerVoice* voice) {
+        if (!voice->matches(key, noteId, channel)) return;
+        switch (dimension) {
+            case SamplerExpression::Tuning:
+                voice->tuning = std::max(-120.0, std::min(120.0, value));
+                break;
+            case SamplerExpression::Pressure:
+                voice->pressure = std::max(0.0, std::min(1.0, value));
+                break;
+            case SamplerExpression::Brightness: {
+                const double brightness = std::max(0.0, std::min(1.0, value));
+                const double hz = std::min(0.49 * m_systemSampleRate, 120.0 * std::exp2(brightness * 7.0));
+                voice->brightnessPole = brightness == 1.0 ? 0.0 : std::exp(-2.0 * kPi * hz / m_systemSampleRate);
+                break;
+            }
+        }
+    });
+}
+
 // Immediately stop all voices
 void Sampler::allNotesOff() { m_voiceManager.allNotesOff(); }
 
@@ -379,7 +423,7 @@ Sampler::StereoSample Sampler::tickVoice(SamplerVoice* voice) {
     // Calculate note tracking offset (disabled in THRU mode)
     double noteOffset = 0.0;
     if (m_playbackMode != PLAYBACK_THRU && m_noteTracking != 0) {
-        noteOffset = (double)(voice->note - m_rootNote);
+        noteOffset = (double)(voice->note - m_rootNote) + voice->tuning;
     }
 
     // Calculate effective pitch and rate based on note tracking mode
@@ -468,11 +512,17 @@ Sampler::StereoSample Sampler::tickVoice(SamplerVoice* voice) {
     // Level seen by STEAL_QUIETEST. A voice still attacking is about to get
     // loud, so rank it by where it is heading rather than steal it first.
     voice->currentLevel = (voice->envState == ENV_ATTACK) ? voice->velocity : level;
-    double gainEnv = level * m_gain;
+    double gainEnv = level * m_gain * (1.0 + voice->pressure);
     voice->ageSamples++;
     StereoSample output;
     output.left = (out1.left + out2.left) * gainEnv;
     output.right = (out1.right + out2.right) * gainEnv;
+    if (voice->brightnessPole) {
+        output.left += voice->brightnessPole * (voice->brightnessLeft - output.left);
+        output.right += voice->brightnessPole * (voice->brightnessRight - output.right);
+    }
+    voice->brightnessLeft = output.left;
+    voice->brightnessRight = output.right;
 
     // Advance grain phases
     double grainIncrement = 1.0 / grainSamples;
@@ -798,6 +848,7 @@ bool Sampler::isLoaded() const { return m_buffer != nullptr && m_bufferFrames > 
 
 std::string Sampler::filename() const { return m_filename; }
 
+#ifndef DB_SAMPLER_PACKET_HOST
 void Sampler::dump() const {
     if (!m_buffer || m_bufferFrames == 0) {
         std::cout << "Sampler: No file loaded" << std::endl;
@@ -807,6 +858,7 @@ void Sampler::dump() const {
     std::cout << "Sampler: \"" << m_filename << "\" - " << m_bufferFrames << " frames, " << m_channels
               << " channels, " << m_fileSampleRate << " Hz (" << length() << " seconds)" << std::endl;
 }
+#endif
 
 //-----------------------------------------------------------------------------
 // Private helper methods
